@@ -1,0 +1,76 @@
+name: CI
+
+# Taxi Viana — aplicacao movel Expo (React Native 0.81, Expo 54).
+#
+# Uma aplicacao movel nao se "aloja": compila-se e publica-se nas lojas.
+# Este pipeline valida o codigo em cada push. A compilacao real (EAS Build)
+# fica no job `build-android`, que so corre quando se cria uma tag de versao —
+# assim nao se gastam as 15 compilacoes gratuitas por mes em cada commit.
+#
+# Para lancar uma versao:  git tag v1.2.0 && git push origin v1.2.0
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualidade:
+    name: Lint, tipos e diagnostico
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Verificar tipos
+        run: npm run typecheck
+
+      # Confirma que as versoes das dependencias sao as compativeis com este
+      # SDK do Expo. E o que apanha o erro classico de "funciona no meu
+      # telemovel, falha no EAS Build".
+      - name: Diagnostico do Expo
+        run: npx expo-doctor
+        continue-on-error: true
+
+  build-android:
+    name: Compilar Android (EAS)
+    needs: qualidade
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Preparar EAS
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          # Criar o segredo EXPO_TOKEN em Settings -> Secrets -> Actions.
+          # Gera-se em expo.dev -> Account settings -> Access tokens.
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - run: npm ci
+
+      # --non-interactive e obrigatorio: sem ele o comando espera por
+      # confirmacao e o job fica bloqueado ate ao timeout.
+      - name: EAS Build
+        run: eas build --platform android --profile production --non-interactive --no-wait

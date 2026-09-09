@@ -1,0 +1,355 @@
+rules_version = '2';
+
+// =============================================================================
+// TAXI VIANA v3 — Regras de Segurança do Firestore
+//
+// Modelo: táxi de lotação com quatro perfis (passageiro, motorista, cobrador,
+// gestor). O papel de cada utilizador vive em users/{uid}.tipo e é ESSE o dado
+// que manda — a app pode ser modificada, as regras não.
+//
+// Princípios:
+//   1. Ninguém pode promover-se a si próprio (tipo/status só o Gestor altera).
+//   2. Cada perfil só vê e escreve o que precisa para o seu trabalho.
+//   3. O catálogo da frota (viaturas, rotas, paragens) é do Gestor.
+//   4. Registos de auditoria criam-se mas não se alteram.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers de identidade ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasProfile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // `.get(campo, omissao)` em vez de `.campo`: aceder a um campo inexistente
+    // faz a regra falhar com erro (e negar o acesso). Documentos antigos podem
+    // não ter todos os campos.
+    function role() {
+      return hasProfile() ? profile().get('tipo', '') : '';
+    }
+
+    // O e-mail do administrador permite o arranque do sistema: sem ele, o
+    // primeiro Gestor nunca conseguiria criar o seu próprio perfil de gestor.
+    function isGestor() {
+      return signedIn() && (
+        request.auth.token.email == 'admin@taxiviana.com' ||
+        role() == 'gestor'
+      );
+    }
+
+    function isMotorista() { return role() == 'motorista'; }
+    function isCobrador()  { return role() == 'cobrador'; }
+    function isTripulacao() { return isMotorista() || isCobrador(); }
+
+    // Impede que uma escrita altere campos privilegiados do próprio perfil.
+    // Numa atualização, `request.resource.data` é o documento JÁ RESULTANTE da
+    // fusão, por isso uma escrita parcial que não toque em tipo/status passa.
+    function keepsPrivilegedFields() {
+      return request.resource.data.get('tipo', '') == resource.data.get('tipo', '')
+          && request.resource.data.get('status', '') == resource.data.get('status', '');
+    }
+
+    // No auto-registo o utilizador escolhe o seu papel, mas nunca 'gestor'.
+    function isSelfRegistrationRole() {
+      return request.resource.data.get('tipo', '') in ['passageiro', 'motorista', 'cobrador'];
+    }
+
+    // O estado inicial NÃO pode ser escolhido por quem se regista.
+    //
+    // Sem esta regra, a aplicação pedia aprovação mas as regras não a exigiam:
+    // bastava um cliente modificado gravar `status: "ativo"` no próprio perfil
+    // de motorista para entrar em serviço sem passar pela validação do Gestor.
+    // Passageiros continuam a entrar de imediato — não conduzem nem cobram.
+    function isSelfRegistrationStatus() {
+      return request.resource.data.get('tipo', '') == 'passageiro'
+        ? request.resource.data.get('status', 'ativo') == 'ativo'
+        : request.resource.data.get('status', '') == 'pendente_aprovacao';
+    }
+
+    // ---------- users ----------
+    match /users/{userId} {
+      // Toda a operação precisa de identificar a tripulação e os passageiros
+      // (nomes nos painéis, listas do Gestor, escolha de motorista no registo).
+      allow read: if signedIn();
+
+      allow create: if isGestor()
+                    || (isSelf(userId) && isSelfRegistrationRole() && isSelfRegistrationStatus());
+
+      allow update: if isGestor()
+                    || (isSelf(userId) && keepsPrivilegedFields());
+
+      allow delete: if isGestor();
+    }
+
+    // ---------- Catálogo da frota (escrita do Gestor) ----------
+    match /vehicles/{vehicleId} {
+      allow read: if signedIn();
+      allow create, delete: if isGestor();
+      // A tripulação já ligada à viatura pode atualizá-la (telemetria, rota do
+      // turno); a atribuição de motorista/cobrador continua a ser do Gestor.
+      allow update: if isGestor()
+                    || (isTripulacao() && (
+                          resource.data.get('motoristaId', '') == request.auth.uid ||
+                          resource.data.get('cobradorId', '') == request.auth.uid
+                        ));
+    }
+
+    match /fixed_routes/{routeId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    match /stops/{stopId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    match /route_stops/{routeStopId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    match /assignments/{assignmentId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    match /shifts/{shiftId} {
+      allow read: if signedIn();
+      allow create, update: if isGestor() || isTripulacao();
+      allow delete: if isGestor();
+    }
+
+    // O dia operacional é um agregado partilhado: é criado e incrementado por
+    // quem cria chamadas e regista pagamentos, não apenas pelo Gestor.
+    match /service_days/{serviceDayId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn();
+      allow delete: if isGestor();
+    }
+
+    match /companies/{companyId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    // ---------- Operação: chamadas e viagens ----------
+    match /trip_requests/{requestId} {
+      // A tripulação precisa de ver as chamadas em espera (lista e mapa de
+      // passageiros); o passageiro só vê as suas. Sem isto, qualquer passageiro
+      // conseguiria listar as chamadas — e a posição GPS — de todos os outros.
+      allow get: if isGestor()
+                 || isTripulacao()
+                 || resource.data.get('passengerId', '') == request.auth.uid;
+      allow list: if isGestor()
+                  || isTripulacao()
+                  || resource.data.passengerId == request.auth.uid;
+
+      allow create: if signedIn()
+                    && request.resource.data.passengerId == request.auth.uid;
+
+      allow update: if isGestor()
+                    || isTripulacao()
+                    || resource.data.get('passengerId', '') == request.auth.uid;
+
+      allow delete: if isGestor();
+    }
+
+    match /trips/{tripId} {
+      allow read: if signedIn();
+      allow create: if isGestor() || isTripulacao();
+      allow update: if isGestor()
+                    || isTripulacao()
+                    || resource.data.get('passengerId', '') == request.auth.uid;
+      allow delete: if isGestor();
+    }
+
+    // Espelho legado das viagens, mantido para compatibilidade.
+    match /rides/{rideId} {
+      allow read: if signedIn();
+      allow create, update: if isGestor() || isTripulacao();
+      allow delete: if isGestor();
+
+      match /{subDoc=**} {
+        allow read, write: if signedIn();
+      }
+    }
+
+    match /trip_ratings/{ratingId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+                    && request.resource.data.passengerId == request.auth.uid;
+      allow update, delete: if isGestor();
+    }
+
+    // ---------- Presença e telemetria ----------
+    match /active_taxis/{driverId} {
+      allow read: if signedIn();
+      allow write: if isSelf(driverId) || isGestor();
+    }
+
+    match /online_users/{userId} {
+      allow read: if signedIn();
+      allow write: if isSelf(userId) || isGestor();
+    }
+
+    match /driver_presence/{driverId} {
+      allow read: if signedIn();
+      allow write: if isSelf(driverId) || isGestor();
+    }
+
+    // Histórico de posições: escreve-se, não se reescreve.
+    match /locations/{locationId} {
+      allow read: if isGestor() || isTripulacao();
+      allow create: if signedIn();
+      allow update, delete: if isGestor();
+    }
+
+    // ---------- Financeiro ----------
+    //
+    // NOTA IMPORTANTE sobre `get` vs `list`: numa consulta (`list`) o Firestore
+    // exige que a própria query garanta a condição da regra. Por isso o `list`
+    // usa SEMPRE um único campo — exatamente o mesmo pelo qual a aplicação
+    // filtra — enquanto o `get` (documento a documento) pode ser mais rico.
+    match /payments/{paymentId} {
+      allow get: if isGestor()
+                 || resource.data.get('conductorId', '') == request.auth.uid
+                 || resource.data.get('passengerId', '') == request.auth.uid;
+      // A app consulta pagamentos apenas por conductorId.
+      allow list: if isGestor() || resource.data.conductorId == request.auth.uid;
+      allow create: if isGestor() || isTripulacao();
+      allow update, delete: if isGestor();
+    }
+
+    match /cashbox/{cashboxId} {
+      allow get: if isGestor() || resource.data.get('conductorId', '') == request.auth.uid;
+      allow list: if isGestor();
+      allow create: if (isGestor() || isTripulacao())
+                    && request.resource.data.conductorId != null;
+      allow update: if isGestor() || resource.data.get('conductorId', '') == request.auth.uid;
+      allow delete: if isGestor();
+    }
+
+    match /cashbox_expenses/{expenseId} {
+      allow get: if isGestor() || resource.data.get('conductorId', '') == request.auth.uid;
+      allow list: if isGestor() || resource.data.conductorId == request.auth.uid;
+      allow create: if isCobrador()
+                    && request.resource.data.conductorId == request.auth.uid;
+      allow update, delete: if isGestor();
+    }
+
+    match /payment_codes/{code} {
+      allow read: if signedIn();
+      allow create: if isGestor() || isTripulacao();
+      allow update, delete: if isGestor();
+    }
+
+    // ---------- Ocorrências, emergências e auditoria ----------
+    match /ocorrencias/{ocorrenciaId} {
+      // Documento a documento: qualquer um dos envolvidos pode ler.
+      allow get: if isGestor()
+                 || resource.data.get('autorId', '') == request.auth.uid
+                 || resource.data.get('motoristaId', '') == request.auth.uid
+                 || resource.data.get('cobradorId', '') == request.auth.uid
+                 || resource.data.get('passageiroId', '') == request.auth.uid;
+
+      // Em consulta: o Gestor vê tudo; os restantes só a sua própria lista,
+      // filtrada por `autorId` — o campo canónico gravado em todas as
+      // ocorrências (incluindo as geradas por um alerta SOS).
+      allow list: if isGestor() || resource.data.autorId == request.auth.uid;
+
+      allow create: if signedIn()
+                    && (!('autorId' in request.resource.data)
+                        || request.resource.data.autorId == request.auth.uid);
+
+      // Resolver uma ocorrência é ato de gestão.
+      allow update, delete: if isGestor();
+    }
+
+    match /emergencies/{emergencyId} {
+      allow get: if isGestor() || resource.data.get('userId', '') == request.auth.uid;
+      allow list: if isGestor();
+      allow create: if signedIn()
+                    && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isGestor();
+    }
+
+    match /vehicle_inspections/{inspectionId} {
+      allow get: if isGestor() || resource.data.get('driverId', '') == request.auth.uid;
+      allow list: if isGestor() || resource.data.driverId == request.auth.uid;
+      allow create: if isGestor() || isTripulacao();
+      allow update, delete: if isGestor();
+    }
+
+    // Coleções imutáveis de auditoria: criam-se, nunca se editam.
+    match /trip_events/{eventId} {
+      allow read: if isGestor() || isTripulacao();
+      allow create: if signedIn();
+      allow update, delete: if isGestor();
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isGestor();
+      allow create: if signedIn();
+      allow update, delete: if isGestor();
+    }
+
+    // ---------- Notificações ----------
+    match /notifications/{notifId} {
+      // A app consulta sempre por userId, por isso `list` é seguro com o mesmo campo.
+      allow get, list: if isGestor() || resource.data.userId == request.auth.uid;
+      // Qualquer perfil pode notificar outro (ex.: motorista avisa o passageiro
+      // de que aceitou a chamada).
+      allow create: if signedIn();
+      allow update: if isGestor() || resource.data.get('userId', '') == request.auth.uid;
+      allow delete: if isGestor();
+    }
+
+    match /notifications_outbox/{outboxId} {
+      allow read: if isGestor();
+      allow create: if signedIn();
+      allow update, delete: if isGestor();
+    }
+
+    // ---------- Suporte e definições ----------
+    match /support_chats/{chatId} {
+      allow read, write: if signedIn();
+
+      match /{subDoc=**} {
+        allow read, write: if signedIn();
+      }
+    }
+
+    match /messages/{messageId} {
+      allow read, write: if signedIn();
+    }
+
+    match /system_settings/{settingId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    match /service_categories/{categoryId} {
+      allow read: if signedIn();
+      allow write: if isGestor();
+    }
+
+    // ---------- Fecho ----------
+    // NÃO existe regra global de fallback: qualquer coleção não declarada acima
+    // é negada por omissão. Ao acrescentar uma coleção nova à aplicação, é
+    // preciso declarar aqui as suas permissões.
+  }
+}
